@@ -98,6 +98,63 @@ class _EagerAgentContext:
         self.new_messages = []
 
 
+def _tool_loggers():
+    """拿到框架**同一个** tool_use 日志器，保证输出格式/颜色/通道一致。
+
+    为什么必须复用而不是自建：用户是靠 `[tool_use] xxx args: {…}` /
+    `tool_result: …` 这两行看工具到底跑没跑、参数对不对。自己另起一个 logger
+    会变成另一种前缀、另一种颜色，等于把熟悉的日志换掉了。
+    """
+    try:
+        import core.agent.tool_executor as _te
+
+        return _te.tool_logger, _te.logger
+    except Exception:  # noqa: BLE001
+        return logger, logger
+
+
+def _log_tool_args(name: Any, args: Any) -> None:
+    """与框架 `ToolExecutor.execute_tools` 逐字一致的参数日志。"""
+    try:
+        tool_logger, _ = _tool_loggers()
+        tool_logger.info(f"{name} args: {args}")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _log_tool_result(content: Any) -> None:
+    """与框架逐字一致的结果日志（必须在截断 + build_content 之后）。"""
+    try:
+        tool_logger, _ = _tool_loggers()
+        tool_logger.info(f"tool_result: {content}")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _log_tool_skipped(name: Any, warn: str) -> None:
+    try:
+        tool_logger, _ = _tool_loggers()
+        tool_logger.warning(warn)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _log_tool_missing(name: Any) -> None:
+    try:
+        tool_logger, _ = _tool_loggers()
+        tool_logger.error(f"Tool {name} not implemented")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _log_tool_error(msg: str) -> None:
+    try:
+        tool_logger, _ = _tool_loggers()
+        tool_logger.error(msg)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _stat(plugin: Any, key: str, delta: int = 1) -> None:
     try:
         stats = getattr(plugin, "_stats", None)
@@ -410,6 +467,10 @@ class EagerTurn:
         exec_args = args
         result = None
 
+        # ★ 与框架逐字一致的参数日志（用户靠它确认工具到底跑没跑、参数对不对）。
+        #   位置也对齐框架：参数解析之后、ON_TOOL_CALL 之前。
+        _log_tool_args(name, args)
+
         # 与框架 ToolExecutor 一致：先跑 ON_TOOL_CALL（参数校验/确认/权限/追踪），
         # 再决定执行或使用钩子给出的结果。这样 multi-decision 的缺参守卫、
         # pipeline-tracer 的轨迹记录都不会被绕过。
@@ -601,11 +662,11 @@ async def execute_tools_with_eager(
             return await coro
         except asyncio.TimeoutError:
             msg = f"Error: Tool '{name}' timed out after {timeout}s"
-            logger.error(msg)
+            _log_tool_error(msg)
             return ToolResult(text=msg)
         except Exception as exc:  # noqa: BLE001
             msg = f"Error: Failed to call tool '{name}': {exc}"
-            logger.error(msg)
+            _log_tool_error(msg)
             return ToolResult(text=msg)
 
     async def _result_for(entry: dict) -> Any:
@@ -613,6 +674,7 @@ async def execute_tools_with_eager(
         if kind == "eager":
             return await _await_record(entry["rec"])
         if kind == "missing":
+            _log_tool_missing(entry.get("name"))
             return ToolResult(text=f"Error: Tool {entry['name']} not implemented")
         if kind == "limit":
             warn = (
@@ -629,6 +691,8 @@ async def execute_tools_with_eager(
         reg_content = await result.assemble_result()
         content = truncate_tool_output(reg_content, max_out)
         content = result.build_content(content)
+        # ★ 与框架逐字一致的结果日志（顺序 = tool_calls 顺序，和框架的日志序列相同）
+        _log_tool_result(content)
         resp.tool_results.append(
             {
                 "role": "tool",
@@ -656,7 +720,7 @@ async def execute_tools_with_eager(
                     f"Tool call limit exceeded: maximum {max_calls} tool calls per turn, "
                     f"skipping tool '{entry['name']}'."
                 )
-                logger.warning(warn)
+                _log_tool_skipped(entry.get("name"), warn)
                 resp.tool_results.append(
                     {
                         "role": "tool",
@@ -667,6 +731,8 @@ async def execute_tools_with_eager(
                 )
                 continue
             if entry["kind"] == "normal":
+                # 与框架一致：参数日志在 ON_TOOL_CALL 之前（记录模型原始参数）
+                _log_tool_args(entry.get("name"), entry["args"])
                 call_ctx = ToolCallContext(
                     tool_call_id=entry.get("id"),
                     tool=entry["tool"],
@@ -703,6 +769,7 @@ async def execute_tools_with_eager(
             return
         if entry["kind"] != "normal":
             continue
+        _log_tool_args(entry.get("name"), entry["args"])
         call_ctx = ToolCallContext(
             tool_call_id=entry.get("id"),
             tool=entry["tool"],
@@ -736,7 +803,7 @@ async def execute_tools_with_eager(
                 f"Tool call limit exceeded: maximum {max_calls} tool calls per turn, "
                 f"skipping tool '{entry['name']}'."
             )
-            logger.warning(warn)
+            _log_tool_skipped(entry.get("name"), warn)
             resp.tool_results.append(
                 {
                     "role": "tool",
