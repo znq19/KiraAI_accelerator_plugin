@@ -424,6 +424,32 @@ A：把你的图（webp/jpg/png）丢进 `wallpapers/` 目录，面板里就会�
 
 > 只记「改了什么 / 为什么」。更早的逐版本细节见 GitHub 提交历史。
 
+### 1.2.2
+
+- **修复：在途流式回复途中热重载 / 热配置（保存配置 / 代码重载）导致重复投递**：
+  - `_emit_segment` 增加 `_terminated` 终止守卫：旧实例 terminate 后，已创建的
+    `StreamEngine` 的 emit 闭包立刻停手（返回 `False` 交回框架，未发段由新实例发送）；
+  - 热重载交接：旧实例 `_remember_active_response` 事后认领会丢失——新实例现在
+    在 `initialize` 时从共享 ctx 认领在途响应（`_stash_handoff` / `_restore_handoff`，
+    60s TTL、认领后清除），并在 `ON_LLM_RESPONSE` 时按 event 的 `(sid, event_id)`
+    把 resp、`_sent_ledger`、`_early_results` 补进新实例；`ContextVar` 当前响应
+    也改为存实例对象，兼容旧实例已 terminate 的交接；
+  - `_make_engine._remember` 把本轮抢发结果快照写到 `resp.__dict__`
+    （`_accel_early_sent_results`），跨实例仍能保持 message_id 对位；
+  - `XMLOutputParser` / 旧 `parse_xml` 路径在 `key` 暂时缺失时仍可用 resp 上的
+    `_accel_early_sent_segments` 跳过已发段（跨版本从 1.2.1 热更新也不重复）；
+  - 其他接管包装器补 `_terminated` 直通：2.x `send_xml_messages`、并行
+    `execute_tools` / 旧 `execute_tool`、`eager_subagent_hooks`、`memory_dump`；
+    `EagerTurn` 终止后不再启动新工具。
+- 新增 `tests/test_hot_reload_race.py`（31 项）：流式中途 terminate、跨版本仅靠
+  resp 标记、ON_LLM_RESPONSE 之后才重载（共享 ctx 交接）、无标记/无 event 安全；
+  全套自检在 3.5.3 / 3.5.2 / 3.5.0 / 3.4.2 四版本通过。
+- 已知边界：从 1.2.1 热更新到 1.2.2 时，旧版本没有结果快照，跨版本在途响应中
+  已发段的 message_id 会以空占位呈现（不重复投递、内容与后续段不丢失）；
+  旧版也不写共享 ctx 交接槽，流已结束且 ON_LLM_RESPONSE 之后、解析之前才切换的
+  极窄窗口无法由新代码补救（流式中途窗口已由 resp 标记覆盖）；1.2.2 起实例之间
+  及后续版本热更新全窗口覆盖，且保留完整 message_id。
+
 ### 1.2.1（KiraAI v3.5.3）
 
 - **兼容 3.5.3 的 `send_message_chain` 签名变更**：框架取消了 `memory_message` / `bot`

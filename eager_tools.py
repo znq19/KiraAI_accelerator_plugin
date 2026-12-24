@@ -310,6 +310,10 @@ class EagerTurn:
 
     # ── 流式输入 ────────────────────────────────────────────────
     def feed(self, fragment: dict) -> None:
+        # 热重载/停用：旧实例已终止后绝不再启动新工具
+        if getattr(self.plugin, "_terminated", False):
+            self.disabled = True
+            return
         if self.closed or self.disabled or not isinstance(fragment, dict):
             return
         try:
@@ -377,6 +381,9 @@ class EagerTurn:
 
     # ── 启动判定 ────────────────────────────────────────────────
     def _try_start(self, state: dict, *, force_empty: bool = False) -> None:
+        if getattr(self.plugin, "_terminated", False):
+            self.disabled = True
+            return
         if self.closed or self.disabled or state["started"]:
             return
         if not state["id"] or not state["name"]:

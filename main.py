@@ -58,6 +58,13 @@ PLUGIN_ID = "kira_accelerator"
 _ACTIVE_RESP: contextvars.ContextVar = contextvars.ContextVar(
     "kira_accelerator_active_response", default=None)
 
+#: 热重载交接：挂在共享 PluginContext 上的私有属性（跨插件实例/跨模块重载都在）。
+#: 值 {key: {"ts": float, "resp": LLMResponse, "segs": [...], "results": [...],
+#:           "records": [...]}}；新实例 initialize 时认领并删除，超过 TTL 丢弃。
+#: 只存有「已抢发段/结果」的在途响应，普通空闲重载不写（无残留）。
+_HANDOFF_ATTR = "_kira_accelerator_handoff"
+_HANDOFF_TTL = 60.0
+
 #: "我们自己的解析正在进行"的标记：按**任务**计数（不是实例变量 / ContextVar）。
 #: 为什么不用实例变量：并发请求 A 抢发解析时（tag handler 可能 await 出图/TTS）
 #: 若 B 的框架解析看到同一个计数 ⇒ B 会跳过解析前剥离 ⇒ 已抢发段被重复执行。
@@ -636,6 +643,12 @@ class AcceleratorPlugin(BasePlugin):
 
     async def initialize(self) -> None:
         self._terminated = False
+        # ★ 热重载交接：从共享 ctx 认领旧实例留下的在途响应/已发段/结果
+        restored_handoff = False
+        try:
+            restored_handoff = bool(self._restore_handoff())
+        except Exception:  # noqa: BLE001
+            logger.debug("[accel] 认领热重载交接状态失败（忽略）", exc_info=True)
         logger.info(
             "[accel] initialize（观测=%s 强制流式=%s 抢先发送=%s 自动思考=%s 工具提前=%s）",
             self.observe_enabled, self.force_stream,
@@ -645,7 +658,9 @@ class AcceleratorPlugin(BasePlugin):
             self._install_stream_engine()
         if self.thinking_enabled or self.normalize_empty_content:
             self._install_request_hook()
-        if self.early_send:
+        # 热配置把 early_send 关掉时，也必须装"去重/交接"解析层来消费旧实例
+        # 已经抢发的段（只剥已发段、不再抢发），否则新实例会重发旧段。
+        if self.early_send or restored_handoff:
             self._install_early_sent_strip()
         if self._tool_gate.enabled or self._eager_enabled:
             self._install_parallel_tools()
@@ -675,6 +690,14 @@ class AcceleratorPlugin(BasePlugin):
         self._ensure_patch_chains()
 
     async def terminate(self) -> None:
+        # 第一次 terminate 时，把在途响应（已抢发段/结果）交给共享 ctx；
+        # 新实例 initialize 会认领（防"流已结束但还没解析"窗口重复投递）。
+        already = bool(getattr(self, "_terminated", False))
+        if not already:
+            try:
+                self._stash_handoff()
+            except Exception:  # noqa: BLE001
+                logger.debug("[accel] 保存热重载交接状态失败（忽略）", exc_info=True)
         # ★★ 先标记"本实例已终止"：即使下面 uninstall 因"被他人覆盖"而跳过，
         #    旧包装也会立刻变成 pass-through（不再抢先发送/对账）。
         self._terminated = True
@@ -1155,6 +1178,17 @@ class AcceleratorPlugin(BasePlugin):
                 # ★ 按 (sid, 轮次) 存：并发/重叠会话下按 sid 存会拿错响应
                 #   ⇒ 要么重复发送、要么把内容丢掉（见 _ckey 的说明）。
                 _k = self._ckey(ctx.sid, getattr(ctx.event, "event_id", None))
+                # ★★ 热重载交接：把本轮已抢发结果快照挂到 resp 私有属性上。
+                #   热配置/停用会重建插件实例（旧实例的 `_early_results` 不会带给新实例）。
+                #   新实例在 `_remember_active_response` 里从 resp 认领这份快照，
+                #   这样已抢发段的 message_id 仍能对位（不重复、不丢 ID）。
+                #   只放私有属性，不碰 text_response / tool_results；异常/无快照都无害。
+                try:
+                    _early_results = list(self._early_results.get(_k) or [])
+                    if _early_results:
+                        resp.__dict__["_accel_early_sent_results"] = _early_results
+                except Exception:  # noqa: BLE001
+                    logger.debug("[accel] 记录抢发结果快照失败（忽略）", exc_info=True)
                 self._resp_by_sid[_k] = resp
                 # ★★★ 2026-09-28（慢轮次加固）：**同时写活动时间戳**。
                 #   以前只有 `_emit_segment`（真抢发过）才写 `_ledger_ts`；
@@ -1441,6 +1475,145 @@ class AcceleratorPlugin(BasePlugin):
                 _parse_inflight_exit(_tok)
         return await mp._parse_xml_msg(seg, tag_set)
 
+    # ══════════════════════════════════════════════════════════
+    # 热重载交接（在途响应/已抢发状态）
+    # ══════════════════════════════════════════════════════════
+    def _handoff_store(self):
+        try:
+            ctx = self.ctx
+            if ctx is None:
+                return None
+            store = getattr(ctx, _HANDOFF_ATTR, None)
+            if not isinstance(store, dict):
+                store = {}
+                setattr(ctx, _HANDOFF_ATTR, store)
+            return store
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _stash_handoff(self) -> None:
+        """terminate：把在途响应（含已发段/结果）移交共享 ctx，供新实例认领。"""
+        resp_map = getattr(self, "_resp_by_sid", None) or {}
+        ledger_map = getattr(self, "_sent_ledger", None) or {}
+        results_map = getattr(self, "_early_results", None) or {}
+        keys = set(resp_map.keys()) | set(ledger_map.keys()) | set(results_map.keys())
+        if not keys:
+            return
+        store = self._handoff_store()
+        if store is None:
+            return
+        now = time.time()
+        for k, item in list(store.items()):
+            ts = item.get("ts") if isinstance(item, dict) else None
+            if not isinstance(ts, (int, float)) or now - ts > _HANDOFF_TTL:
+                store.pop(k, None)
+        for k in keys:
+            resp = resp_map.get(k)
+            segs = list(ledger_map.get(k) or [])
+            results = list(results_map.get(k) or [])
+            if not segs and not results and resp is not None:
+                segs = self._response_segments(resp)
+                results = self._response_results(resp)
+            if not segs and not results:
+                continue
+            store[k] = {
+                "ts": now,
+                "resp": resp,
+                "segs": segs,
+                "results": results,
+                "records": list(self._chain_records.get(k) or []),
+            }
+        if len(store) > 32:
+            for k in list(store)[: len(store) - 32]:
+                store.pop(k, None)
+        if not store:
+            try:
+                delattr(self.ctx, _HANDOFF_ATTR)
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        # 清理兜底：若插件停用/卸载后没有新实例来认领，TTL 到期由事件循环
+        # 自动回收交接槽（避免共享 ctx 上长期保留响应对象）。
+        try:
+            import asyncio as _aio
+            loop = _aio.get_running_loop()
+            ctx = self.ctx
+            _ttl = _HANDOFF_TTL
+
+            def _expire(_ctx=ctx, _store=store, _ttl=_ttl):
+                try:
+                    cur = getattr(_ctx, _HANDOFF_ATTR, None)
+                    if not isinstance(cur, dict):
+                        return
+                    cutoff = time.time() - _ttl
+                    for k, item in list(cur.items()):
+                        ts = item.get("ts") if isinstance(item, dict) else None
+                        if not isinstance(ts, (int, float)) or ts <= cutoff:
+                            cur.pop(k, None)
+                    if not cur:
+                        delattr(_ctx, _HANDOFF_ATTR)
+                except Exception:  # noqa: BLE001
+                    pass
+
+            loop.call_later(_HANDOFF_TTL + 0.1, _expire)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _restore_handoff(self) -> bool:
+        """initialize：认领旧实例留在共享 ctx 上的在途状态（认领后删除）。
+
+        返回是否认领到任何有效的在途状态（供调用方决定是否安装去重解析层）。
+        """
+        try:
+            ctx = self.ctx
+            store = getattr(ctx, _HANDOFF_ATTR, None) if ctx is not None else None
+        except Exception:  # noqa: BLE001
+            store = None
+        if not isinstance(store, dict):
+            return False
+        now = time.time()
+        restored = False
+        for k, item in list(store.items()):
+            store.pop(k, None)
+            if not isinstance(item, dict):
+                continue
+            ts = item.get("ts")
+            if not isinstance(ts, (int, float)) or now - ts > _HANDOFF_TTL:
+                continue
+            resp = item.get("resp")
+            segs = list(item.get("segs") or [])
+            results = list(item.get("results") or [])
+            if not segs and resp is not None:
+                segs = self._response_segments(resp)
+            if not results and resp is not None:
+                results = self._response_results(resp)
+            if not segs and not results:
+                continue
+            did = False
+            if resp is not None and k not in self._resp_by_sid:
+                self._resp_by_sid[k] = resp
+                did = True
+            if segs and not self._sent_ledger.get(k):
+                self._sent_ledger[k] = segs
+                did = True
+            if results and not self._early_results.get(k):
+                self._early_results[k] = results
+                did = True
+            recs = item.get("records")
+            if recs and not self._chain_records.get(k):
+                self._chain_records[k] = recs
+                did = True
+            if did:
+                restored = True
+                if k not in self._ledger_ts:
+                    self._ledger_ts[k] = ts
+        if not store:
+            try:
+                delattr(ctx, _HANDOFF_ATTR)
+            except Exception:  # noqa: BLE001
+                pass
+        return restored
+
     @on.llm_response(priority=Priority.LOW)
     async def _remember_active_response(self, event, resp, *_):
         """把「本任务当前响应」放进 ContextVar，供随后的 parse_xml 精确定位。
@@ -1450,17 +1623,81 @@ class AcceleratorPlugin(BasePlugin):
           · 字典中旧条目先于当前条目，旧条目台账为空 ⇒ 当前轮不剥离。
         ContextVar 是 task-local，不会像实例变量那样串会话；只作**首选**，
         找不到时仍回退到文本择优。
+
+        ★ 热重载/热配置：新实例还要把旧实例留下的响应认领到自己的台账，
+          否则旧实例已抢发的段会被框架重发（并发窗口见 _adopt_active_response）。
         """
+        if getattr(self, "_terminated", False):
+            # 极端竞态：旧实例已 terminate，但它的 ON_LLM_RESPONSE 处理器在清理前
+            # 仍收到旧响应。此时给它即将出现的新实例留下共享 ctx 交接槽。
+            try:
+                if event is not None and (self._response_segments(resp)
+                                          or self._response_results(resp)):
+                    self._adopt_active_response(event, resp)
+                    self._stash_handoff()
+            except Exception:  # noqa: BLE001
+                logger.debug("[accel] 已终止实例记录响应交接失败（忽略）", exc_info=True)
+            return
         try:
-            _ACTIVE_RESP.set((id(self), resp))
+            # 存实例对象本身（不是 id）：热配置新旧实例共用该 ContextVar，
+            # 新实例可凭 `旧实例._terminated` 认领旧 resp（见 _active_response）。
+            _ACTIVE_RESP.set((self, resp))
         except Exception:  # noqa: BLE001
             pass
+        try:
+            self._adopt_active_response(event, resp)
+        except Exception:  # noqa: BLE001
+            logger.debug("[accel] 认领当前响应失败（忽略）", exc_info=True)
+
+    def _adopt_active_response(self, event, resp) -> None:
+        """热重载交接：把旧实例留在 resp 上的已抢发状态认领进新实例。
+
+        背景（1.2.1 审计复现）：热配置/热重载只 terminate 旧实例并新建实例，
+        在途 `StreamEngine` 的 `on_complete` 会把 resp/`_early_results` 写进
+        **旧实例**；新实例的 `_resp_by_sid`/`_sent_ledger`/`_early_results` 为空。
+        框架随后调用本处理器时，这里按 event 的 `(sid, event_id)` 把 resp
+        登记进新实例，并从 resp 的私有标记恢复：
+          · `_accel_early_sent_segments` ⇒ `_sent_ledger`（解析时跳过已发段）
+          · `_accel_early_sent_results`  ⇒ `_early_results`（message_id 对位）
+        只补充缺失项，不覆盖新实例自己已有的本轮状态。
+        """
+        if resp is None or event is None:
+            return
+        # 只有带「已抢发」标记的响应才需要认领；普通响应不在此制造额外缓存。
+        segs = self._response_segments(resp)
+        results = self._response_results(resp)
+        if not segs and not results:
+            return
+        sid = self._sid_key(getattr(event, "sid", None))
+        if not sid:
+            return
+        k = self._ckey(sid, getattr(event, "event_id", None))
+        try:
+            if self._resp_by_sid.get(k) is not resp:
+                if len(self._resp_by_sid) > 32:
+                    self._resp_by_sid.clear()
+                self._resp_by_sid[k] = resp
+            self._ledger_ts[k] = time.time()
+            if segs and not self._sent_ledger.get(k):
+                self._sent_ledger[k] = list(segs)
+            if results and not self._early_results.get(k):
+                self._early_results[k] = list(results)
+        except Exception:  # noqa: BLE001
+            logger.debug("[accel] 认领响应台账失败（忽略）", exc_info=True)
 
     def _active_response(self):
         try:
             value = _ACTIVE_RESP.get()
-            if isinstance(value, tuple) and len(value) == 2 and value[0] == id(self):
-                return value[1]
+            if isinstance(value, tuple) and len(value) == 2:
+                owner, resp = value
+                if owner is self:
+                    return resp
+                # ★ 热重载：旧实例已 terminate，新实例在同一个任务里读到它留下的
+                #   ContextVar（热配置不换模块 ⇒ 同一个 ContextVar 对象）⇒ 认领。
+                if getattr(owner, "_terminated", False):
+                    return resp
+                # 旧版本写的是 `(id(self), resp)`：int 无法判断归属，不采用
+                # （回退到 _resp_by_sid 文本择优；跨版本由 ctx 交接槽补齐）。
         except Exception:  # noqa: BLE001
             pass
         return None
@@ -1473,6 +1710,15 @@ class AcceleratorPlugin(BasePlugin):
         except Exception:  # noqa: BLE001
             return []
 
+    @staticmethod
+    def _response_results(resp) -> list:
+        """从响应私有属性读「已抢发结果」快照（热重载交接用）。"""
+        try:
+            results = getattr(resp, "_accel_early_sent_results", None)
+            return list(results) if isinstance(results, (list, tuple)) else []
+        except Exception:  # noqa: BLE001
+            return []
+
     def _response_for_text(self, text: str, key: str = None):
         """按「当前任务响应 → 指定键 → 最新同文响应」的顺序定位本轮状态。
 
@@ -1481,6 +1727,13 @@ class AcceleratorPlugin(BasePlugin):
           2. 2.x 还能拿到 event 对应的 key，先校验；
           3. 最后才按文本反查，并**优先最新时间戳**，避免旧同文条目抢先命中。
         """
+        # 热重载兜底：极晚到达的交接槽（旧处理器在清理竞态中写入）在解析前认领。
+        try:
+            ctx = self.ctx
+            if ctx is not None and getattr(ctx, _HANDOFF_ATTR, None):
+                self._restore_handoff()
+        except Exception:  # noqa: BLE001
+            logger.debug("[accel] 解析前认领交接槽失败（忽略）", exc_info=True)
         want = (text or "").strip()
         if not want:
             return None, None
@@ -1489,6 +1742,10 @@ class AcceleratorPlugin(BasePlugin):
             for k, resp in list(getattr(self, "_resp_by_sid", {}).items()):
                 if resp is active:
                     return k, active
+            # ★ 热重载交接：active resp 可能尚未写进新实例的 `_resp_by_sid`
+            #   （旧引擎的 `_remember` 写在旧实例）⇒ 不能因为字典里没有就丢弃。
+            #   返回当前 key（可能为 None），后续 `_turn_for_text` 会从 resp 标记取段。
+            return key, active
         if key:
             resp = getattr(self, "_resp_by_sid", {}).get(key)
             # 精确轮次键最可信（与旧行为一致）；兼容只带计数标记的响应桩。
@@ -1521,8 +1778,15 @@ class AcceleratorPlugin(BasePlugin):
         k, resp = self._response_for_text(text)
         if resp is None:
             return None, [], []
-        return (k, list(self._sent_ledger.get(k) or []) or self._response_segments(resp),
-                list(self._early_results.get(k) or []))
+        segs = list(self._sent_ledger.get(k) or []) if k else []
+        if not segs:
+            # 热重载交接：旧实例的台账没传过来时，用 resp 上自带的已发段标记。
+            segs = self._response_segments(resp)
+        early = list(self._early_results.get(k) or []) if k else []
+        if not early:
+            # 旧实例写下的结果快照（同版本热配置有；跨版本旧版无则空）。
+            early = self._response_results(resp)
+        return k, segs, early
 
     def _parse_strip_factory(self, original):
         """包 `MessageDeliveryService.parse_xml`：解析**之前**刨掉已抢发段。
@@ -1548,7 +1812,7 @@ class AcceleratorPlugin(BasePlugin):
                 return await original(xml_data, tag_set, *args, **kwargs)
             try:
                 key, segs, early = self._turn_for_text(xml_data)
-                if key and segs:
+                if segs:
                     from .early_sent import strip_early_sent_smart
                     stripped = strip_early_sent_smart(xml_data, len(segs), segs)
                     # 先统计剥离实际剥掉多少（必须在去重之前，否则去重删掉残留
@@ -1652,7 +1916,7 @@ class AcceleratorPlugin(BasePlugin):
         if not isinstance(text, str) or not text.strip():
             return None
         key, segs, early = self._turn_for_text(text)
-        if not key or not segs:
+        if not segs:
             return None
         from .early_sent import (
             drop_duplicate_blocks,
@@ -1993,6 +2257,12 @@ class AcceleratorPlugin(BasePlugin):
         ctx 必须来自**这一次**请求（request 上挂的 SendCtx）——
         用实例变量会在并发会话下把消息发到别的会话去。
         """
+        # ★ 热重载/热配置：一旦本实例已 terminate，在途流式引擎的 _emit 回调
+        #   必须立刻停手（返回 False ⇒ StreamEngine 把未发段放回缓冲、交回框架
+        #   由新实例统一发送）。否则旧引擎继续抢发后半段、记在旧实例台账里，
+        #   新实例不知情 ⇒ 重复投递（1.2.1 审计复现）。
+        if getattr(self, "_terminated", False):
+            return False
         import asyncio
 
         mp = getattr(self.ctx, "message_processor", None)
@@ -2552,8 +2822,13 @@ class AcceleratorPlugin(BasePlugin):
             logger.debug("[accel] 当前框架没有原生 subagent hooks，跳过")
             return
 
+        plugin = self
+
         def factory(original):
             async def on_llm_request(self, *args, **kwargs):
+                # 热重载后旧包装若因被第三方覆盖而没卸掉：直接透传原实现
+                if getattr(plugin, "_terminated", False):
+                    return await original(self, *args, **kwargs)
                 # 用 *args/**kwargs 接住未来框架可能新增的参数；前两个仍按
                 # (ctx, request) 读取，取不到就静默跳过，不影响原钩子。
                 await original(self, *args, **kwargs)
@@ -2630,6 +2905,8 @@ class AcceleratorPlugin(BasePlugin):
 
         def factory(original):
             async def execute_tool(self, *args, **kwargs):
+                if getattr(plugin, "_terminated", False):
+                    return await original(self, *args, **kwargs)
                 # ★ v1.0.90：原样透传；自己要的三个值从 args/kwargs 里取
                 event = args[0] if args else kwargs.get("event")
                 resp = args[1] if len(args) > 1 else kwargs.get("resp")
@@ -2800,7 +3077,8 @@ class AcceleratorPlugin(BasePlugin):
                 _passthru = (
                     {} if on_tool_update is None else {"on_tool_update": on_tool_update}
                 )
-                if kwargs or not isinstance(self, IMToolExecutor):
+                if (getattr(plugin, "_terminated", False)
+                        or kwargs or not isinstance(self, IMToolExecutor)):
                     return await original(
                         self, resp, tool_set, config=config,
                         on_tool_call=on_tool_call, on_tool_result=on_tool_result,
@@ -3062,8 +3340,12 @@ class AcceleratorPlugin(BasePlugin):
             logger.exception("[accel] 导入 SessionManager 失败，跳过落盘优化")
             return
 
+        plugin = self
+
         def factory(original):
             def _save_memory(self, *args, **kwargs):
+                if getattr(plugin, "_terminated", False):
+                    return original(self, *args, **kwargs)
                 # ★ v1.0.90：框架调用点，签名同样要透传
                 memory = args[0] if args else kwargs.get("memory")
                 path = args[1] if len(args) > 1 else kwargs.get("path")
@@ -3230,6 +3512,8 @@ class AcceleratorPlugin(BasePlugin):
         def factory(original):
             async def send_xml_messages(self, event=None, xml_data=None,
                                         tag_set=None, *args, **kwargs):
+                if getattr(plugin, "_terminated", False):
+                    return await original(self, event, xml_data, tag_set, *args, **kwargs)
                 # ★ 按 sid 取"本轮响应"。
                 #   ⚠️ 刻意**不**回退到 self._current_resp：那是实例级的，
                 #   并发会话下可能是**别的会话**的响应，拿它去剥离就会
